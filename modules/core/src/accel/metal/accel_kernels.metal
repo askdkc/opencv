@@ -64,6 +64,27 @@ static_assert(sizeof(uint4)    == 16 && alignof(uint4)    == 16, "Elem16");
 static_assert(sizeof(Elem24)   == 24 && alignof(Elem24)   == 8,  "Elem24");
 static_assert(sizeof(Elem32)   == 32 && alignof(Elem32)   == 16, "Elem32");
 
+// Four adjacent pixels are one access. Reverse both the group index and
+// the pixel order within each group, keeping the channels together.
+template<typename T> struct Pixels4 { T v; };
+struct RGB4 { uchar4 a, b, c; };
+
+template<typename T>
+inline T flipGroup(T pixel, bool) { return pixel; }
+
+template<typename T>
+inline Pixels4<T> flipGroup(Pixels4<T> group, bool reverse)
+{
+    return { reverse ? group.v.wzyx : group.v };
+}
+
+inline RGB4 flipGroup(RGB4 g, bool reverse)
+{
+    if (!reverse)
+        return g;
+    return { uchar4(g.c.yzw, g.b.z), uchar4(g.b.w, g.c.x, g.a.w, g.b.x), uchar4(g.b.y, g.a.xyz) };
+}
+
 template<typename T>
 inline void runFlip(device const uchar* src,
                     device uchar* dst,
@@ -79,7 +100,7 @@ inline void runFlip(device const uchar* src,
         for (uint x = gid.x; x < p.cols; x += tpg.x)
         {
             const uint sx = p.flipCols ? (p.cols - 1u - x) : x;
-            drow[x] = srow[sx];
+            drow[x] = flipGroup(T(srow[sx]), p.flipCols != 0);
         }
     }
 }
@@ -108,6 +129,30 @@ inline void runFlipInplace(device uchar* data,
         }
     }
 }
+
+// Each thread transposes four aligned rows of four pixels in registers.
+#define INST_TRANSPOSE4(TAG, TYPE) \
+kernel void transpose4_##TAG( \
+    device const uchar* src [[buffer(0)]], \
+    device uchar* dst [[buffer(1)]], \
+    constant TransposeParams& p [[buffer(2)]], \
+    uint2 gid [[thread_position_in_grid]], \
+    uint2 tpg [[threads_per_grid]]) \
+{ \
+    for (uint y = gid.y; y < p.rows / 4; y += tpg.y) \
+        for (uint x = gid.x; x < p.cols / 4; x += tpg.x) \
+        { \
+            TYPE v[4]; \
+            for (uint i = 0; i < 4; i++) \
+                v[i] = reinterpret_cast<device const TYPE*>(src + p.srcOffset + (4 * y + i) * p.sstep)[x]; \
+            for (uint i = 0; i < 4; i++) \
+                reinterpret_cast<device TYPE*>(dst + p.dstOffset + (4 * x + i) * p.dstep)[y] = \
+                    TYPE(v[0][i], v[1][i], v[2][i], v[3][i]); \
+        } \
+}
+
+INST_TRANSPOSE4(a1, uchar4)
+INST_TRANSPOSE4(a2, ushort4)
 
 // Tiled shared-memory transpose (+1 padding avoids bank conflicts).
 template<typename T, uint TILE, uint BLOCK_Y>
@@ -222,8 +267,8 @@ inline void runTransposeInplaceTiled(device uchar* data,
     }
 }
 
-#define INST_FLIP_PAIR(TAG, TYPE) \
-kernel void flip_##TAG( \
+#define INST_FLIP(NAME, TYPE) \
+kernel void NAME( \
     device const uchar* src [[buffer(0)]], \
     device uchar* dst [[buffer(1)]], \
     constant FlipParams& p [[buffer(2)]], \
@@ -231,7 +276,15 @@ kernel void flip_##TAG( \
     uint2 tpg [[threads_per_grid]]) \
 { \
     runFlip<TYPE>(src, dst, p, gid, tpg); \
-} \
+}
+
+INST_FLIP(flip4_a1, Pixels4<uchar4>)
+INST_FLIP(flip4_a2, Pixels4<ushort4>)
+INST_FLIP(flip4_a3, RGB4)
+INST_FLIP(flip4_a4, Pixels4<uint4>)
+
+#define INST_FLIP_PAIR(TAG, TYPE) \
+INST_FLIP(flip_##TAG, TYPE) \
 kernel void flip_inplace_##TAG( \
     device uchar* data [[buffer(0)]], \
     constant FlipParams& p [[buffer(1)]], \

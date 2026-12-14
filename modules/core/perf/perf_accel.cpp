@@ -9,7 +9,7 @@
 namespace opencv_test { namespace {
 using namespace perf;
 
-#define ACCEL_SIZES sz1080p, sz2160p
+#define ACCEL_SIZES sz1080p, sz2160p, Size(16, 16), Size(64, 64)
 #define ACCEL_TYPES CV_8UC1, CV_8UC3, CV_8UC4, CV_32FC1, CV_32FC4
 
 typedef perf::TestBaseWithParam<tuple<Size, MatType> > Accel_Size_MatType;

@@ -186,7 +186,11 @@ A built-in backend registers itself in `registry.cpp`; tests register theirs wit
   recommended working set size on macOS, or 32 MiB on mobile). Compute kernels
   (`src/accel/metal/accel_kernels.metal`) are compiled at runtime with safe IEEE math from embedded
   MSL source and implement `flip`, `transpose` (out-of-place and in-place), and strided 2-D device
-  copies.
+  copies. For aligned shared buffers up to 32 KiB, the backend can run flip and transpose
+  synchronously on the CPU using the same bytes when the stream is idle. This avoids GPU
+  submission overhead for small images. If work is pending, the operation stays on the GPU
+  stream to preserve ordering. Device-only allocations always use the GPU kernels for supported
+  operations.
 
 ### GPU kernel compilation
 

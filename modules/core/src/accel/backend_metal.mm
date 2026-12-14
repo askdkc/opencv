@@ -73,6 +73,7 @@ constexpr uint32_t kBlockX = 32;
 constexpr uint32_t kBlockY = 8;
 constexpr uint32_t kMaxGridDim = 65535;
 constexpr size_t kBlitRowThreshold = 32;
+constexpr size_t kInlineBytes = 32 * 1024;
 
 inline bool viewsNonOverlappingOrSame(const UMat& a, const UMat& b)
 {
@@ -595,8 +596,16 @@ public:
         return makePtr<MetalEvent>(seq, state_);
     }
 
+    bool idle() const
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        return state_->inFlight.empty() && state_->stickyError.empty();
+    }
+
     void synchronize() CV_OVERRIDE
     {
+        if (idle())
+            return;
         withAutoreleasePool([&]() {
             state_->waitUpTo(UINT64_MAX, "synchronize");
         });
@@ -831,6 +840,22 @@ void encodeBufferCopy2d(MetalDevice& dev, id<MTLCommandBuffer> cb,
     encodeNonOverlappingCopy2d(dev, cb, srcBuf, srcOff, srcStep, dstBuf, dstOff, dstStep, widthBytes, rows);
 }
 
+// For small, directly accessible buffers an inline operation costs less than a
+// command buffer round trip. Never wait for the GPU just to take this path.
+bool canRunInline(const UMat& src, const UMat& dst, const MetalStream& stream)
+{
+    return src.total() * src.elemSize() <= kInlineBytes &&
+           !src.u->copyOnMap() && !dst.u->copyOnMap() &&
+           isAligned(src.offset, src.step[0], dst.offset, dst.step[0], elemAlign((int)src.elemSize())) &&
+           stream.idle();
+}
+
+Mat sharedView(const UMat& m, AccessFlag access)
+{
+    m.handle(access); // Apply the same access bookkeeping as a GPU write.
+    return Mat(m.rows, m.cols, m.type(), m.u->data + m.offset, m.step[0]);
+}
+
 class MetalCoreOps CV_FINAL : public CoreOps
 {
 public:
@@ -844,19 +869,33 @@ public:
             return true;
 
         MetalStream& s = metalStreamOf(stream);
+        if (canRunInline(src, dst, s))
+        {
+            Mat out = sharedView(dst, ACCESS_WRITE);
+            cv::flip(sharedView(src, ACCESS_READ), out, flipCode);
+            return true;
+        }
         MetalDevice& dev = *devs_[s.device_];
         const int esz = (int)src.elemSize();
         const bool inplace = (src.u == dst.u);
         const bool wide = isAligned(src.offset, src.step[0], dst.offset, dst.step[0], elemAlign(esz));
-        const std::string kname = (inplace ? "flip_inplace_" : "flip_") + kernelTag(esz, wide);
+        // A continuous column is a row with the two flip axes interchanged.
+        const bool column = src.cols == 1 && src.isContinuous() && dst.isContinuous();
+        const uint32_t cols = column ? src.rows : src.cols;
+        const bool flipRows = !column && flipCode <= 0;
+        const bool flipCols = column ? flipCode <= 0 : flipCode != 0;
+        const bool packed = !inplace && cols % 4 == 0 && esz <= 4 &&
+                            isAligned(src.offset, column ? 0 : src.step[0],
+                                      dst.offset, column ? 0 : dst.step[0], 4 * elemAlign(esz));
+        const std::string kname = (inplace ? "flip_inplace_" : packed ? "flip4_" : "flip_") + kernelTag(esz, wide);
 
         withAutoreleasePool([&]() {
             id<MTLComputePipelineState> pso = dev.pipeline(kname);
             const uint32_t by = clampedBlockY(pso);
             FlipParams params = {
                 src.offset, src.step[0], dst.offset, dst.step[0],
-                (uint32_t)src.rows, (uint32_t)src.cols,
-                flipCode <= 0 ? 1u : 0u, flipCode != 0 ? 1u : 0u
+                column ? 1u : (uint32_t)src.rows, packed ? cols / 4 : cols,
+                flipRows, flipCols
             };
 
             if (inplace)
@@ -901,12 +940,40 @@ public:
         if (inplace && src.rows != src.cols)
             return false;
 
+        if (canRunInline(src, dst, s))
+        {
+            Mat out = sharedView(dst, ACCESS_WRITE);
+            cv::transpose(sharedView(src, ACCESS_READ), out);
+            return true;
+        }
+
         const bool wide = isAligned(src.offset, src.step[0], dst.offset, dst.step[0], elemAlign(esz));
         const std::string tag = kernelTag(esz, wide);
         const uint32_t rows = (uint32_t)src.rows;
         const uint32_t cols = (uint32_t)src.cols;
 
         const bool dispatched = withAutoreleasePool([&]() -> bool {
+            if (!inplace && (rows == 1 || cols == 1) && src.isContinuous() && dst.isContinuous())
+            {
+                // Transposing a dense vector changes only its shape.
+                const size_t bytes = src.total() * esz;
+                id<MTLCommandBuffer> cb = s.newCommandBuffer();
+                encodeBufferCopy2d(dev, cb, bufferOf(src.handle(ACCESS_READ)), src.offset, bytes,
+                                   bufferOf(dst.handle(ACCESS_WRITE)), dst.offset, bytes, bytes, 1);
+                s.commit(cb);
+                return true;
+            }
+            if (!inplace && esz <= 2 && (rows | cols) % 4 == 0 &&
+                isAligned(src.offset, src.step[0], dst.offset, dst.step[0], 4 * esz))
+            {
+                id<MTLComputePipelineState> pso = dev.pipeline("transpose4_" + tag);
+                const uint32_t by = clampedBlockY(pso);
+                TransposeParams params = { src.offset, src.step[0], dst.offset, dst.step[0], rows, cols };
+                id<MTLBuffer> bufs[2] = { bufferOf(src.handle(ACCESS_READ)), bufferOf(dst.handle(ACCESS_WRITE)) };
+                dispatchCompute(s, pso, bufs, 2, &params, sizeof(params),
+                                grid2d(cols / 4, rows / 4, kBlockX, by), MTLSizeMake(kBlockX, by, 1));
+                return true;
+            }
             if (inplace)
             {
                 const uint32_t tile = (esz <= 8) ? 16u : 8u;

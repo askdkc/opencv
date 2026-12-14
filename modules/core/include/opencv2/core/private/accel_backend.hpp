@@ -95,7 +95,8 @@ public:
 
 Arguments are UMats on the device of @p stream, outputs already have their final size and type.
 An operation takes the memory of its arguments with UMat::handle() (ACCESS_WRITE for outputs),
-queues its work on @p stream and passes the arguments to Stream::retain(). It returns false,
+and passes the arguments to Stream::retain() if it queues work on @p stream. A backend may
+also complete an operation inline on shared memory when the stream is idle. It returns false,
 before queueing anything, when it cannot run that call, for example while the CPU holds a Mat view
 of an argument; the CPU then runs it. An output may be the input itself (an in-place call), and
 each operation handles that as suits it. */

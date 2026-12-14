@@ -1158,9 +1158,8 @@ accel::Device gpuDevice(const std::string& backend)
     return d;
 }
 
-//! a kernel wrote @p m (UMat::handle(ACCESS_WRITE)); the CPU path leaves the host copy current.
-//! The host copy is marked stale before the launch, so where the CPU addresses the memory in place,
-//! a kernel that falls back to the CPU still counts as written by the device.
+//! The backend wrote @p m via UMat::handle(ACCESS_WRITE). This includes inline
+//! operations on shared buffers and does not by itself prove a GPU launch.
 bool writtenByDevice(const UMat& m)
 {
     return m.u->hostCopyObsolete();
@@ -1177,8 +1176,8 @@ TEST_P(Core_Accel_GPU, kernels_are_launched)
     UMat input = src.upload(device), flipped, transposed;
     flipped.createOn(device, src.size(), src.type());
     transposed.createOn(device, Size(src.rows, src.cols), src.type());
-    // The direct backend result is true only after a successful GPU launch. UMat flags
-    // alone cannot distinguish a launch from fallback on a shared-memory APU.
+    // This input exceeds Metal's inline limit. UMat flags alone cannot distinguish
+    // a launch from fallback on a shared-memory APU.
     ASSERT_TRUE(ops->flip(input, flipped, 1, device.threadStream()));
     ASSERT_TRUE(ops->transpose(input, transposed, device.threadStream()));
     accel::synchronize(device);
@@ -1481,8 +1480,9 @@ TEST(Core_Accel_Metal, edge_and_grid_stride_shapes)
         }
     }
 
-    // Exercise grid-stride loops beyond kMaxGridDim (65535 * 32 for flip X / transpose32).
-    const Size gridStrideSizes[] = { Size(1, 2100000), Size(2100000, 1) };
+    // Dense vectors use a linear dispatch or copy. An odd width and two
+    // rows still exercise grid-stride loops beyond 65535 * 32 columns.
+    const Size gridStrideSizes[] = { Size(1, 2100000), Size(2100000, 1), Size(2100001, 2) };
     for (size_t s = 0; s < sizeof(gridStrideSizes) / sizeof(gridStrideSizes[0]); s++)
     {
         const Mat src = randomMat(gridStrideSizes[s], CV_8UC1);
@@ -1497,6 +1497,52 @@ TEST(Core_Accel_Metal, edge_and_grid_stride_shapes)
         EXPECT_EQ(0, cvtest::norm(ef, toHost(f), NORM_INF)) << gridStrideSizes[s];
         EXPECT_EQ(0, cvtest::norm(et, toHost(tr), NORM_INF)) << gridStrideSizes[s];
     }
+}
+
+TEST(Core_Accel_Metal, packed_strided_regions)
+{
+    const accel::Device d = gpuDevice("metal");
+    // Aligned starts and padded rows, with partial threadgroups on both axes.
+    const Rect roi(4, 3, 260, 132);
+    for (int type : { CV_8UC1, CV_16UC1, CV_8UC3, CV_8UC4 })
+    {
+        SCOPED_TRACE(typeToString(type));
+        const Mat src = randomMat(Size(272, 140), type);
+        UMat u = src.upload(d);
+        for (int code = -1; code <= 1; ++code)
+        {
+            Mat expected = src.clone();
+            UMat output = src.upload(d);
+            cv::flip(src(roi), expected(roi), code);
+            cv::flip(u(roi), output(roi), code);
+            EXPECT_EQ(0, cvtest::norm(expected, toHost(output), NORM_INF));
+        }
+        const Rect tr(4, 3, roi.height, roi.width);
+        Mat expected = randomMat(Size(144, 268), type);
+        UMat output = expected.upload(d);
+        cv::transpose(src(roi), expected(tr));
+        cv::transpose(u(roi), output(tr));
+        EXPECT_EQ(0, cvtest::norm(expected, toHost(output), NORM_INF));
+    }
+}
+
+TEST(Core_Accel_Metal, small_shared_region_after_gpu_write)
+{
+    const accel::Device d = gpuDevice("metal");
+    const Mat src = randomMat(Size(1024, 768), CV_8UC4);
+    const Rect roi(8, 7, 16, 16);
+    Mat expected;
+    cv::flip(src, expected, 1);
+    cv::transpose(expected(roi), expected(roi));
+    cv::flip(expected(roi), expected(roi), -1);
+
+    UMat u = src.upload(d), dst;
+    cv::flip(u, dst, 1);
+    cv::transpose(dst(roi), dst(roi));
+    accel::synchronize(d);
+    cv::flip(dst(roi), dst(roi), -1);
+    EXPECT_EQ(d, accel::getDevice(dst));
+    EXPECT_EQ(0, cvtest::norm(expected, toHost(dst), NORM_INF));
 }
 
 TEST(Core_Accel_Metal, in_place_all_element_sizes)
